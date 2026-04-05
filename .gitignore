@@ -1,0 +1,4 @@
+logs_gpu/
+__pycache__/
+model_gpu_5/
+.vscode/
