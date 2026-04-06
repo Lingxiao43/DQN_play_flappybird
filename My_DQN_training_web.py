@@ -11,15 +11,20 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.edge.service import Service # 新增 Edge 服务包
 from selenium.webdriver.edge.options import Options # 新增 Edge 选项包
 
-from My_DQN_torch_gpu import DQN, ReplayBuffer
+from My_DQN_torch_gpu import DQN, PrioritizedReplayBuffer
 import config
 
 import os
 import sys
+import subprocess
 
 import mss
 
 import utils
+
+import ctypes
+if os.name == 'nt':
+    ctypes.windll.winmm.timeBeginPeriod(1) # 提升 Windows 计时器精度为 1ms
 
 
 # 关闭底层C库的stderr输出
@@ -38,21 +43,28 @@ class FlappyBirdWebEnv:
         print("开始创建 Edge 浏览器环境...")
         options = webdriver.EdgeOptions()
         # 优化启动参数
+        options.add_argument('--log-level=3') # 屏蔽严重级别以下的绝大部分 Chromium 内部日志
+        options.add_argument('--silent')      # 静默模式
         options.add_argument('--disable-gpu')
         options.add_argument('--mute-audio')
         options.add_argument('--no-sandbox')
         options.add_argument('--disable-dev-shm-usage')
-        # options.add_argument('--disable-features=XRCompositor,OpenXR,WebXR,WebXRIncubations')
-        # options.add_argument('--disable-3d-apis')
-        # options.add_argument('--disable-xr-device-consent-prompt-for-testing')
-        # 隐藏自动化标志，防止网站检测
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_argument('--ignore-certificate-errors') # 忽略证书错误，阻止SSL报错
+        options.add_argument('--ignore-ssl-errors')
+        options.add_argument('--disable-features=XRCompositor,OpenXR,WebXR,WebXRIncubations') # 直接关掉 OpenXR 和 WebXR，防止刷屏
+        options.add_argument('--disable-xr-device-consent-prompt-for-testing')
+        
+        # 隐藏自动化标志，并彻底禁用 Chromium 内部的日志级联动（屏蔽 DevTools listening... 和大多数底层 ERROR）
+        options.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
         options.add_experimental_option('useAutomationExtension', False)
         
         # 页面加载策略：只要 DOM 加载完就返回，不等待图片
         options.page_load_strategy = 'eager' 
 
-        self.driver = webdriver.Edge(options=options)
+        # 将底层驱动的全部输出定向到黑洞，彻底剥夺其打印终端的权限
+        service = Service(log_output=subprocess.DEVNULL)
+        self.driver = webdriver.Edge(service=service, options=options)
+        
         # 这里设置为 60 秒，给了足够长的时间让网速慢的连接完全加载 HTML 和核心 JS
         self.driver.set_page_load_timeout(60) 
         self.driver.set_window_rect(x=0, y=0, width=800, height=800) # 将窗口固定在屏幕左上角并指定尺寸，供 mss 抓取
@@ -69,29 +81,6 @@ class FlappyBirdWebEnv:
         print("等待游戏网页加载...")
         time.sleep(10)
 
-        # 尝试注入 Hook 获取分数
-        # 注意: 不同的基于 HTML5 的 Flappy Bird 实现分数存储不同。
-        # 这里拦截 fillText，如果游戏用 fillText 绘制数字，就能抓到。
-        # 我们还可以注入全局监听，捕获重置状态。
-        hook_script = """
-        window.game_score = 0;
-        window.is_game_over = false;
-        
-        // 挂钩 canvas 的 fillText
-        const originalFillText = CanvasRenderingContext2D.prototype.fillText;
-        CanvasRenderingContext2D.prototype.fillText = function(text, x, y, maxWidth) {
-            if (!isNaN(parseInt(text))) {
-                const newScore = parseInt(text);
-                if (newScore !== window.game_score) {
-                    window.game_score = newScore;
-                    document.title = "FBScore:" + newScore;
-                }
-            }
-            return originalFillText.apply(this, arguments);
-        };
-        """
-        self.driver.execute_script(hook_script)
-
         # ============ 性能优化核心 ============
         # 1. 缓存截图区域（不需要每帧都去找驱动要坐标）
         window_rect = self.driver.get_window_rect()
@@ -104,6 +93,39 @@ class FlappyBirdWebEnv:
         # 2. 全局只初始化一次 mss 实例
         self.sct = mss.mss()
         # ======================================
+
+        # 3. 开启后台多线程，负责与浏览器的异步通信，0毫秒阻塞主线程！
+        import threading
+        self.score_lock = threading.Lock()
+        self.current_score_cache = 0
+        self.is_running = True
+        self.score_thread = threading.Thread(target=self._score_updater, daemon=True)
+        self.score_thread.start()
+
+    def _score_updater(self):
+        js_code = """
+        if (typeof window.fb_game === 'undefined' || !window.fb_game) {
+            const app = window.pc ? (window.pc.app || window.pc.Application.getApplication()) : null;
+            if (app) {
+                const scriptComp = app.root.findComponents("script").find(c => c.game);
+                if (scriptComp) window.fb_game = scriptComp.game;
+            }
+        }
+        return window.fb_game ? window.fb_game.score : 0;
+        """
+        while self.is_running:
+            # 尝试获取锁，不阻塞（防止和 restart 等阶段的 Selenium 操作冲突）
+            if self.score_lock.acquire(blocking=False):
+                try:
+                    score = self.driver.execute_script(js_code)
+                    if score is not None:
+                        self.current_score_cache = score
+                except Exception:
+                    pass
+                finally:
+                    self.score_lock.release()
+            # 出让 CPU 并在后台稍作睡眠，大约保持几十次的轮询
+            time.sleep(0.01)
         
         
     def get_screen(self):
@@ -116,24 +138,8 @@ class FlappyBirdWebEnv:
             return np.zeros((100, 100), dtype=np.uint8)
             
     def get_score(self):
-        try:
-            import win32gui
-            score_val = [self.last_score] if hasattr(self, 'last_score') else [0]
-            def enum_cb(hwnd, _):
-                if win32gui.IsWindowVisible(hwnd):
-                    title = win32gui.GetWindowText(hwnd)
-                    if "FBScore:" in title:
-                        try:
-                            # 提取 FBScore: 后面的第一个数字块
-                            score_str = title.split("FBScore:")[1].split()[0].split("-")[0]
-                            score_val[0] = int(score_str)
-                        except:
-                            pass
-            win32gui.EnumWindows(enum_cb, None)
-            self.last_score = score_val[0]
-            return score_val[0]
-        except Exception as e:
-            return 0
+        # 极速返回后台多线程已经查好的缓存分数，彻底切断 DOM I/O 阻塞
+        return self.current_score_cache
         
     # def take_action(self, action):
     #     # 动作 1 代表跳跃（鼠标点击画布中心）
@@ -178,55 +184,37 @@ class FlappyBirdWebEnv:
                 pass
 
     def restart(self):
-        try:
-            self.driver.refresh()
-            time.sleep(5) # 照顾慢网速，多睡一会儿
-        except Exception as e:
-            # 刷新超时也是同样的道理，忽略后停止加载
-            self.driver.execute_script("window.stop();")
-            time.sleep(2)
-        
-
-
-        # 页面刷新后，需要重新注入钩子脚本，否则无法抓取分数！
-        hook_script = """
-        window.game_score = 0;
-        window.is_game_over = false;
-        
-        const originalFillText = CanvasRenderingContext2D.prototype.fillText;
-        CanvasRenderingContext2D.prototype.fillText = function(text, x, y, maxWidth) {
-            if (!isNaN(parseInt(text))) {
-                const newScore = parseInt(text);
-                if (newScore !== window.game_score) {
-                    window.game_score = newScore;
-                    document.title = "FBScore:" + newScore;
-                }
-            }
-            return originalFillText.apply(this, arguments);
-        };
-        """
-        self.driver.execute_script(hook_script)
-        
-        time.sleep(1)
-        # 模拟点击 Start 按钮重开 (横向 50%, 纵向 78.571%)
-        try:
-
-            js_click_start = """
-            const canvas = document.querySelector('canvas');
-            if (canvas) {
-                const rect = canvas.getBoundingClientRect();
-                const x = rect.left + rect.width * 0.5;
-                const y = rect.top + rect.height * 0.78571;
-                const eventArgs = {clientX: x, clientY: y, bubbles: true, cancelable: true, view: window};
-                canvas.dispatchEvent(new MouseEvent('mousedown', eventArgs));
-                canvas.dispatchEvent(new MouseEvent('mouseup', eventArgs));
-            }
-            """
-            self.driver.execute_script(js_click_start)
+        # 让后台的分数请求线程不要来干扰重启时的重新连线，加锁
+        with self.score_lock:
+            self.current_score_cache = 0 # 将计分清零
+            try:
+                self.driver.refresh()
+                time.sleep(5) # 照顾慢网速，多睡一会儿
+            except Exception as e:
+                # 刷新超时也是同样的道理，忽略后停止加载
+                self.driver.execute_script("window.stop();")
+                time.sleep(2)
             
-            time.sleep(0.5)
-        except Exception as e:
-            pass
+            time.sleep(1)
+            # 模拟点击 Start 按钮重开 (横向 50%, 纵向 78.571%)
+            try:
+
+                js_click_start = """
+                const canvas = document.querySelector('canvas');
+                if (canvas) {
+                    const rect = canvas.getBoundingClientRect();
+                    const x = rect.left + rect.width * 0.5;
+                    const y = rect.top + rect.height * 0.78571;
+                    const eventArgs = {clientX: x, clientY: y, bubbles: true, cancelable: true, view: window};
+                    canvas.dispatchEvent(new MouseEvent('mousedown', eventArgs));
+                    canvas.dispatchEvent(new MouseEvent('mouseup', eventArgs));
+                }
+                """
+                self.driver.execute_script(js_click_start)
+                
+                time.sleep(0.5)
+            except Exception as e:
+                pass
 
 def preprocess_state(state, w, h):
     # 调整大小并归一化
@@ -239,14 +227,16 @@ if __name__ == '__main__':
     game_h = 100
 
     agent = DQN(game_w, game_h, config.ACTION_SIZE, config.DQN_model_path, config.DQN_log_path)
-    replay_buffer = ReplayBuffer(capacity=config.REPLAY_SIZE)
+    replay_buffer = PrioritizedReplayBuffer(capacity=config.REPLAY_SIZE)
+    buffer_save_path = "replay_buffer.pkl"
+    replay_buffer.load(buffer_save_path)
     
     # 实例化 Web 环境
     env = FlappyBirdWebEnv()
 
-    target_fps = 2  # 提高基础帧率，保证响应速度 (原来是5)
+    target_fps = 15  # 目标帧率锁定在 ~15帧。这对于 DQN 感知重力已经非常平滑（DeepMind 原版 Atari 也是 15 FPS）
     frame_interval = 1.0 / target_fps
-    ACTION_SKIP = 1  # 动作跳帧数。60fps 下，每6帧跳1次 = 相当于大脑只跑在 10fps
+    ACTION_SKIP = 1  # 取消跳帧休眠！让每一次循环都变为有效的运算+动作帧，成倍提高动作密集度
     
     for i_episode in range(config.EPISODES):
         env.restart()
@@ -275,9 +265,14 @@ if __name__ == '__main__':
         
         score = 0
         prev_score = 0
-        no_score_change_steps = 0
 
         pause = False
+
+        # 【重点】定义本局第一帧的绝对目标时间
+        next_frame_time = time.time()
+        
+        static_frame_count = 0 # 记录画面连续静止的跳帧数
+        
 
         while not done:
             pause = utils.pause_game(pause) # 监听暂停键
@@ -296,6 +291,8 @@ if __name__ == '__main__':
                 # 1. 选出动作 (0:不动, 1:跳跃)
                 # game_state shape 为 [4, H, W]
                 action = agent.choose_action(game_state)
+                if update_count == 1:
+                    action = 1 # 第一帧强制跳跃，帮助小鸟离开起始管道，进入正常的游戏循环
                 env.take_action(action)
                 
                 # 2. 获取下一帧
@@ -311,64 +308,89 @@ if __name__ == '__main__':
                 state_deque.append(next_single_frame)
                 next_game_state = np.concatenate(list(state_deque), axis=0)
                 
-                # 3. 读取 JS 内存里的分数
+                # 3. 读取真正的内部过柱子分数，彻底消减时间漂移噪声
                 current_score = env.get_score()
                 
                 # --- 奖励计算 ---
-                reward = 0
                 if current_score > prev_score:
-                    reward = 1.0 # 过一个管子给1分
-                    print(f"[{i_episode}] 过管子! 当前分数: {current_score}")
+                    reward = 10.0 # 【核心】过大奖！真正指引网络的目标
                     prev_score = current_score
-                    no_score_change_steps = 0
                 else:
-                    reward = 0.01 # 存活奖励
-                    no_score_change_steps += 1
+                    reward = 0.0 # 存活微小奖励，作为早期的学习梯度
                 
                 # --- 判断死亡 ---
-                # 在 HTML5 画布游戏中，死亡最典型的特征是画面不再滚动（或者弹出了 Game Over 标志）
-                # 由于现在帧率很高，相邻两帧可能极为相似，这里降低阈值和增加 update_count 容错
+                # 在 HTML5 画布游戏中，死亡最典型的特征是画面不再滚动
+                # 由于小鸟死后会有下落动画，然后才弹出 Game Over 并静止
                 diff = cv2.absdiff(game_screen_gray, next_game_screen_gray)
-                if np.mean(diff) < 0.1 and update_count > target_fps * 2:  # 连续几秒画面没变化，且已经过了前几秒的适应期
+                if np.mean(diff) < 0.1:
+                    static_frame_count += 1
+                else:
+                    static_frame_count = 0
+                
+                # 如果画面连续静止超过约 1.0 秒 (根据 ACTION_SKIP 和 fps 估算)，判定为彻底死亡
+                if static_frame_count > (target_fps / ACTION_SKIP) * 1.0:
                     done = True
-                    reward = -1.0 # 死亡惩罚
-                    print(f"[{i_episode}] 检测到游戏结束, 结算分数: {current_score}")
+                    reward = -10.0 # 与巨大的过柱惩罚对等，不再是微秒级的惩罚
+
+                    final_score = current_score
+                    print(f"游戏结束，最终分数: {final_score}")
 
                 # 4. 存经验池
                 replay_buffer.add(game_state, action, reward, next_game_state, done)
                 
                 # 5. 训练更新
                 if replay_buffer.size() > config.MINIMAL_SIZE:
-                    b_gs, b_a, b_r, b_ngs, b_d = replay_buffer.sample(config.BATCH_SIZE)
-                    transition_dict = {
-                        'game_states': b_gs,
-                        'actions': b_a,
-                        'rewards': b_r,
-                        'next_game_states': b_ngs,
-                        'dones': b_d
-                    }
-                    loss = agent.update(transition_dict)
-                    total_loss += loss
+                    if step_count % 2 == 0: # 每15帧更新一次，保持高响应
+                        b_gs, b_a, b_r, b_ngs, b_d, indices, weights = replay_buffer.sample(config.BATCH_SIZE)
+                        transition_dict = {
+                            'game_states': b_gs,
+                            'actions': b_a,
+                            'rewards': b_r,
+                            'next_game_states': b_ngs,
+                            'dones': b_d,
+                            'weights': weights
+                        }
+                        loss, td_errors = agent.update(transition_dict)
+                        
+                        # 利用 TD-Error 更新经验池的优先级(核心改动)
+                        replay_buffer.update_priorities(indices, td_errors)
+                        
+                        # 衰减 epsilon（加快衰减：2000次更新后降为最低）
+                        agent.epsilon -= (config.INITIAL_EPSILON - config.FINAL_EPSILON) / 10000
+                        agent.epsilon = max(config.FINAL_EPSILON, agent.epsilon)
+                        total_loss += loss
                 
                 game_state = next_game_state
                 game_screen_gray = next_game_screen_gray
                 total_reward += reward
+                if done:
+                    print(f"[{i_episode}] 检测到游戏结束, 结算分数: {total_reward:.2f}")
 
-            # 控制循环速度
-            # time.sleep(0.01)
-            elapsed = time.time() - start_time
-            if elapsed < frame_interval:
-                time.sleep(frame_interval - elapsed)
+            # 控制循环速度（高精度绝对时间控帧）
+            next_frame_time += frame_interval
+            sleep_time = next_frame_time - time.time()
+            
+            if sleep_time > 0:
+                # 混合睡眠：留 2ms 死等，其余时间出让 CPU
+                if sleep_time > 0.002:
+                    time.sleep(sleep_time - 0.002)
+                while time.time() < next_frame_time:
+                    pass
+            else:
+                # 如果超时（例如反向传播耗时过长），重置基准时间，防止疯狂补帧加速
+                next_frame_time = time.time()
 
-        # 衰减 epsilon
-        agent.epsilon -= (config.INITIAL_EPSILON - config.FINAL_EPSILON) / 500.0
-        agent.epsilon = max(config.FINAL_EPSILON, agent.epsilon)
-        agent.save_model()
+        if i_episode % 10 == 0:
+            agent.save_model()
         
+        # 每一轮结束都保存经验池，如果是超大数据量建议10-50轮保存一次，目前先每轮保存
+        if i_episode % 20 == 0:
+            replay_buffer.save(buffer_save_path)
+            
         avg_loss = total_loss / update_count if update_count > 0 else 0
         avg_reward = total_reward / update_count if update_count > 0 else 0
         episode_time = time.time() - episode_start_time
         fps = step_count / episode_time if episode_time > 0 else 0
         action_fps = action_frame_count / episode_time if episode_time > 0 else 0
-        print(f"第 {i_episode} 轮结束 | 平均奖励: {avg_reward:.4f} | 平均 Loss: {avg_loss:.4f} | Epsilon: {agent.epsilon:.3f}")
+        print(f"第 {i_episode} 轮结束 | 平均奖励: {avg_reward:.7f} | 平均 Loss: {avg_loss:.4f} | Epsilon: {agent.epsilon:.6f}")
         print(f"| 总帧率: {fps:.2f} FPS | 动作帧率: {action_fps:.2f} FPS")

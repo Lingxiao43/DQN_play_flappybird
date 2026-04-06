@@ -16,29 +16,75 @@ import numpy as np
 import os
 import config
 
-class ReplayBuffer:
-    '''
-    经验回放池
+class PrioritizedReplayBuffer:
+    def __init__(self, capacity, alpha=0.6):
+        self.capacity = capacity
+        self.alpha = alpha
+        self.buffer = []
+        self.pos = 0
+        self.priorities = np.zeros((capacity,), dtype=np.float32)
+        self.max_priority = 1.0
 
-    采用双端队列，自动淘汰旧经验
-    '''
-    def __init__(self, capacity):
-        """
+    def add(self, game_state, action, reward, next_game_state, done):
+        if len(self.buffer) < self.capacity:
+            self.buffer.append((game_state, action, reward, next_game_state, done))
+        else:
+            self.buffer[self.pos] = (game_state, action, reward, next_game_state, done)
+        # 用最大的优先级初始化新加入的经验，确保刚发生的事必被拿出来复习
+        self.priorities[self.pos] = self.max_priority
+        self.pos = (self.pos + 1) % self.capacity
+
+    def sample(self, batch_size, beta=0.4):
+        current_size = len(self.buffer)
+        prios = self.priorities[:current_size]
+        probs = prios ** self.alpha
+        probs /= probs.sum()
         
-        """
-        self.buffer = deque(maxlen=capacity) # 双端队列，自动淘汰旧经验
-
-    def add(self, game_state, action, reward, next_game_state, done): 
-        self.buffer.append((game_state, action, reward, next_game_state, done)) 
-
-    def sample(self, batch_size): 
-        transitions = random.sample(self.buffer, batch_size)
+        # 按照 TD-Error 决定的概率进行非均匀采样
+        indices = np.random.choice(current_size, batch_size, p=probs, replace=False)
+        transitions = [self.buffer[idx] for idx in indices]
         game_state, action, reward, next_game_state, done = zip(*transitions)
-        return np.array(game_state), action, reward, np.array(next_game_state), done 
+        
+        # 计算重要性采样权重 (Importance Sampling Weights)
+        weights = (current_size * probs[indices]) ** (-beta)
+        weights /= weights.max()
+        
+        return np.array(game_state), action, reward, np.array(next_game_state), done, indices, np.array(weights, dtype=np.float32)
 
-    def size(self): 
+    def update_priorities(self, indices, td_errors):
+        for idx, err in zip(indices, td_errors):
+            prio = abs(err) + 1e-5 # 给予基础优先级防零
+            self.priorities[idx] = prio
+            self.max_priority = max(self.max_priority, prio)
+
+    def size(self):
         return len(self.buffer)
 
+    def save(self, file_path):
+        import pickle
+        try:
+            with open(file_path, 'wb') as f:
+                pickle.dump({'buffer': self.buffer, 'pos': self.pos, 'priorities': self.priorities[:len(self.buffer)]}, f)
+            print(f"优先经验池已保存至: {file_path}，当前大小: {self.size()}")
+        except Exception as e:
+            print(f"保存经验池失败: {e}")
+
+    def load(self, file_path):
+        import pickle
+        import os
+        if os.path.exists(file_path):
+            try:
+                with open(file_path, 'rb') as f:
+                    data = pickle.load(f)
+                    self.buffer = data.get('buffer', [])
+                    self.pos = data.get('pos', 0)
+                    loaded_prios = data.get('priorities', [])
+                    self.priorities[:len(loaded_prios)] = loaded_prios
+                print(f"成功加载优先经验池: {file_path}，当前大小: {self.size()}")
+            except Exception as e:
+                print(f"优先经验池格式可能不兼容或加载失败，从零开始！({e})")
+        else:
+            print(f"经验池文件不存在，将从零开始收集数据。")
 
 class QNetwork(torch.nn.Module):
     def __init__(self, game_w, game_h, action_dim):
@@ -48,15 +94,13 @@ class QNetwork(torch.nn.Module):
         self.action_dim = action_dim
 
         self.conv_game = nn.Sequential(
-            nn.Conv2d(4, 32, kernel_size=5, stride=1, padding='same'),
+            # 采用 Nature DQN 经典的无池化网络结构（通过大卷积核+大步长降维）
+            nn.Conv2d(4, 32, kernel_size=8, stride=4),
             nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2),
-            nn.Conv2d(32, 64, kernel_size=5, stride=1, padding='same'),
+            nn.Conv2d(32, 64, kernel_size=4, stride=2),
             nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1, padding='same'),
-            nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2)
+            nn.Conv2d(64, 64, kernel_size=3, stride=1),
+            nn.ReLU()
         )
 
 
@@ -72,17 +116,17 @@ class QNetwork(torch.nn.Module):
 
         ''' 全连接层 '''
         self.fc_layers = nn.Sequential(
-            nn.Linear(game_flatten_dim, 512),
+            nn.Linear(game_flatten_dim, 256),
             nn.ReLU(),
             nn.Dropout(config.DROPOUT_RATE),
 
-            nn.Linear(512, 256),
+            nn.Linear(256, 128),
             nn.ReLU(),
             nn.Dropout(config.DROPOUT_RATE),
         )
 
-        self.fc_v = nn.Linear(256, 1)
-        self.fc_a = nn.Linear(256, self.action_dim)
+        self.fc_v = nn.Linear(128, 1)
+        self.fc_a = nn.Linear(128, self.action_dim)
 
         self._init_weights() # 初始化权重
 
@@ -192,7 +236,9 @@ class DQN():
             action (int): 选择执行的动作编号。
         """
         if np.random.random() < self.epsilon:
-            action = np.random.randint(self.action_dim)
+            # action = np.random.randint(self.action_dim)
+            # 90%概率不跳(0)，10%概率跳(1)。让小鸟在探索期呈现出自然的抛物线跌落，而不是火箭升空
+            action = 1 if np.random.random() < 0.12 else 0 
         else:
             # 转为Tensor并加batch和通道维度
             game_tensor = torch.tensor(game_state, dtype=torch.float32).unsqueeze(0).to(self.device)
@@ -208,34 +254,32 @@ class DQN():
     # -------------
     def update(self, transition_dict):
         """
-        根据转移字典，更新一次网络。
-
-        参数:
-            transition_dict (['states':, 'actions', 'rewards', 'next_states', 'dones']): 转移字典
+        根据转移字典，更新一次网络。带优先级重要性采样。
         """
+        # 解析传入权重
+        weights = torch.tensor(transition_dict['weights'], dtype=torch.float).view(-1,1).to(self.device)
+        
         # 转为PyTorch张量
         game_states = torch.tensor(transition_dict['game_states'], dtype=torch.float).to(self.device)
         actions = torch.tensor(transition_dict['actions']).view(-1,1).to(self.device)
         rewards = torch.tensor(transition_dict['rewards'], dtype=torch.float).view(-1,1).to(self.device)
         next_game_states = torch.tensor(transition_dict['next_game_states'], dtype=torch.float).to(self.device)
         dones = torch.tensor(transition_dict['dones'], dtype=torch.float).view(-1,1).to(self.device)
-        """view(行数，列数)，重塑张量形状,-1表示自动取值"""
         
         '''正向传播'''
         q_values = self.q_net(game_states).gather(1, actions) # Q值
 
         # Double DQN计算maxQ值
-        max_action = self.q_net(next_game_states).max(1)[1].view(-1, 1)
-        max_next_q_values = self.target_q_net(next_game_states).gather(1, max_action)
-
-        q_targets = rewards + self.gamma * max_next_q_values * (1 - dones) # TD误差目标
-        
-        # if self.count % 100 == 0:
-        #     print(f"Q mean: {q_values.mean().item()}, Q max: {q_values.max().item()}, Q min: {q_values.min().item()}")
-        #     print(f"Q_target mean: {q_targets.mean().item()}, Q_target max: {q_targets.max().item()}, Q_target min: {q_targets.min().item()}")
+        with torch.no_grad():
+            max_action = self.q_net(next_game_states).max(1)[1].view(-1, 1)
+            max_next_q_values = self.target_q_net(next_game_states).gather(1, max_action)
+            q_targets = rewards + self.gamma * max_next_q_values * (1 - dones) # TD误差目标
 
         '''反向传播'''
-        dqn_loss = torch.mean(self.loss(q_values, q_targets))
+        # 计算 TD误差 并带权重计算 Loss
+        td_errors = q_targets - q_values
+        dqn_loss = torch.mean(weights * (td_errors ** 2))
+        
         self.optimizer.zero_grad() # 清除梯度
         dqn_loss.backward() # 反向传播更新参数
         torch.nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=4.0)  # 新增梯度裁剪
@@ -250,7 +294,7 @@ class DQN():
         if self.count % 20 == 0:
             self.writer.add_scalar('loss', dqn_loss.item(), self.count)
 
-        return dqn_loss.item()
+        return dqn_loss.item(), td_errors.detach().cpu().numpy().flatten()
     
     # ---------------------------
     # 保存模型
