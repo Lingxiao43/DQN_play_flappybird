@@ -122,7 +122,7 @@ class QNetwork(torch.nn.Module):
 
             nn.Linear(256, 128),
             nn.ReLU(),
-            nn.Dropout(config.DROPOUT_RATE),
+            nn.Dropout(config.DROPOUT_RATE)
         )
 
         self.fc_v = nn.Linear(128, 1)
@@ -206,7 +206,17 @@ class DQN():
         if os.path.exists(self.model_path):
             print("model exists, load model\n")
             # 读取旧参数
-            pretrained_dict = torch.load(self.model_path)
+            checkpoint = torch.load(self.model_path)
+
+            # --- 新增：判断是否是包含 epsilon 的新格式 ---
+            if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+                pretrained_dict = checkpoint['model_state_dict']
+                # self.epsilon = checkpoint.get('epsilon', self.epsilon) # 重置epsilon
+                self.count = checkpoint.get('count', self.count)
+                print(f"成功恢复保存的 Epsilon: {self.epsilon:.6f}, 已训练步数: {self.count}")
+            else:
+                pretrained_dict = checkpoint # 兼容旧版本只有权重的情况
+
             model_dict = self.q_net.state_dict()
             
             # 将旧参数中与当前网络结构匹配的参数筛选出来
@@ -240,8 +250,8 @@ class DQN():
             # 90%概率不跳(0)，10%概率跳(1)。让小鸟在探索期呈现出自然的抛物线跌落，而不是火箭升空
             action = 1 if np.random.random() < 0.12 else 0 
         else:
-            # 转为Tensor并加batch和通道维度
-            game_tensor = torch.tensor(game_state, dtype=torch.float32).unsqueeze(0).to(self.device)
+            # 转为Tensor并加batch和通道维度。此时从uint8转换为float32并归一化
+            game_tensor = torch.tensor(game_state, dtype=torch.float32).unsqueeze(0).to(self.device) / 255.0
 
             self.q_net.eval()
             with torch.no_grad():
@@ -259,11 +269,11 @@ class DQN():
         # 解析传入权重
         weights = torch.tensor(transition_dict['weights'], dtype=torch.float).view(-1,1).to(self.device)
         
-        # 转为PyTorch张量
-        game_states = torch.tensor(transition_dict['game_states'], dtype=torch.float).to(self.device)
+        # 转为PyTorch张量，仅在这里真正占用到显存并转化为 float32 归一化
+        game_states = torch.tensor(transition_dict['game_states'], dtype=torch.float).to(self.device) / 255.0
         actions = torch.tensor(transition_dict['actions']).view(-1,1).to(self.device)
         rewards = torch.tensor(transition_dict['rewards'], dtype=torch.float).view(-1,1).to(self.device)
-        next_game_states = torch.tensor(transition_dict['next_game_states'], dtype=torch.float).to(self.device)
+        next_game_states = torch.tensor(transition_dict['next_game_states'], dtype=torch.float).to(self.device) / 255.0
         dones = torch.tensor(transition_dict['dones'], dtype=torch.float).view(-1,1).to(self.device)
         
         '''正向传播'''
@@ -296,9 +306,16 @@ class DQN():
 
         return dqn_loss.item(), td_errors.detach().cpu().numpy().flatten()
     
+
     # ---------------------------
     # 保存模型
     # ---------------------------
     def save_model(self):
-        torch.save(self.q_net.state_dict(), self.model_path)
-        print("Save to path:", self.model_path)
+        # 打包保存网络参数、epsilon以及更新步数
+        save_dict = {
+            'model_state_dict': self.q_net.state_dict(),
+            'epsilon': self.epsilon,
+            'count': self.count
+        }
+        torch.save(save_dict, self.model_path)
+        print(f"Save to path: {self.model_path} | 当前 Epsilon: {self.epsilon:.6f}")

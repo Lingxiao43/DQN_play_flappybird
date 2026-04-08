@@ -12,7 +12,7 @@ def pause_game(paused):
     按下 T 暂停游戏
     """
     keys = key_check() # 读取输入
-    if 'T' in keys: # 读取到T时翻转暂停状态
+    if '\\' in keys: # 读取到T时翻转暂停状态
         if paused: # paused == True
             paused = False
             print('start game')
@@ -28,7 +28,7 @@ def pause_game(paused):
         while True:
             keys = key_check()
             # pauses game and can get annoying.
-            if 'T' in keys:
+            if '\\' in keys:
                 if paused:
                     paused = False
                     print('start game')
@@ -116,3 +116,14 @@ def preprocess_state(state_gray_img):
     state = state.astype(np.float32) * 2.0 / 255.0
     
     return state
+
+if __name__ == "__main__":
+    # 测试pause_game函数
+    paused = True
+    while True:
+        paused = pause_game(paused)
+        if not paused:
+            print("游戏正在运行...")
+        else:
+            print("游戏已暂停。")
+        time.sleep(1)

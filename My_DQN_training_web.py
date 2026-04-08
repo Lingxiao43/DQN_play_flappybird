@@ -189,13 +189,20 @@ class FlappyBirdWebEnv:
             self.current_score_cache = 0 # 将计分清零
             try:
                 self.driver.refresh()
-                time.sleep(5) # 照顾慢网速，多睡一会儿
+                time.sleep(2) # 照顾慢网速，多睡一会儿
             except Exception as e:
-                # 刷新超时也是同样的道理，忽略后停止加载
-                self.driver.execute_script("window.stop();")
-                time.sleep(2)
+                # # 刷新超时也是同样的道理，忽略后停止加载
+                # self.driver.execute_script("window.stop();")
+                # time.sleep(2)
+                #  # 抛出异常，不再执行 window.stop 强行学习垃圾数据
+                raise RuntimeError(f"浏览器刷新网络超时: {e}")
             
-            time.sleep(1)
+            # 【新增】安全检查：若无 canvas 证明网页根本没刷出来（断网或错误页）
+            canvas_exists = self.driver.execute_script("return !!document.querySelector('canvas');")
+            if not canvas_exists:
+                raise RuntimeError("未检测到游戏画面，游戏网页加载失败！")
+            
+            # time.sleep(1)
             # 模拟点击 Start 按钮重开 (横向 50%, 纵向 78.571%)
             try:
 
@@ -219,7 +226,7 @@ class FlappyBirdWebEnv:
 def preprocess_state(state, w, h):
     # 调整大小并归一化
     state = cv2.resize(state, (w, h))
-    return np.expand_dims(state, axis=0).astype(np.float32) / 255.0 # 归一化且变为 (1, H, W)
+    return np.expand_dims(state, axis=0) # 保持 uint8 格式不转 float32，可骤减 75% 内存与磁盘空间
 
 if __name__ == '__main__':
     # 为了兼容你原有的网络结构
@@ -238,8 +245,36 @@ if __name__ == '__main__':
     frame_interval = 1.0 / target_fps
     ACTION_SKIP = 1  # 取消跳帧休眠！让每一次循环都变为有效的运算+动作帧，成倍提高动作密集度
     
+    # === 紧急保存拦截器 ===
+    import signal
+    def exit_handler(sig, frame):
+        print("\n[中断] 检测到程序停止信号 (Ctrl+C)，开始强制保存！")
+        try:
+            agent.save_model()
+            replay_buffer.save(buffer_save_path)
+            print(">>> 安全保存完毕，可以退出。 <<<")
+        except Exception as e:
+            print("保存失败:", e)
+        finally:
+            sys.exit(0)
+    signal.signal(signal.SIGINT, exit_handler)
+    
     for i_episode in range(config.EPISODES):
-        env.restart()
+        # 【新增】：捕获 restart 过程中的极其危险网络超时情况
+        try:
+            env.restart()
+        except RuntimeError as e:
+            print(f"\n[网络错误中断] {e}")
+            print(">>> 检测到网络或画面掉线，正在紧急保存经验池和模型... <<<")
+            
+            # 由于可能未获得任何步数记录，可以稍微容错
+            try:
+                agent.save_model()
+                replay_buffer.save(buffer_save_path)
+            except Exception as se:
+                print(f"紧急保存出错: {se}")
+            print(">>> 安全保存完毕，程序安全退出。请在恢复网络连接后重新重启脚本。 <<<")
+            sys.exit(1)
         
         step_count = 0
         update_count = 0
@@ -294,6 +329,20 @@ if __name__ == '__main__':
                 if update_count == 1:
                     action = 1 # 第一帧强制跳跃，帮助小鸟离开起始管道，进入正常的游戏循环
                 env.take_action(action)
+
+                # 控制循环速度（高精度绝对时间控帧）
+                next_frame_time += frame_interval
+                sleep_time = next_frame_time - time.time()
+                
+                if sleep_time > 0:
+                    # 混合睡眠：留 2ms 死等，其余时间出让 CPU
+                    if sleep_time > 0.002:
+                        time.sleep(sleep_time - 0.002)
+                    while time.time() < next_frame_time:
+                        pass
+                else:
+                    # 如果超时（例如反向传播耗时过长），重置基准时间，防止疯狂补帧加速
+                    next_frame_time = time.time()
                 
                 # 2. 获取下一帧
                 next_game_screen_gray = env.get_screen()
@@ -340,7 +389,7 @@ if __name__ == '__main__':
                 
                 # 5. 训练更新
                 if replay_buffer.size() > config.MINIMAL_SIZE:
-                    if step_count % 2 == 0: # 每15帧更新一次，保持高响应
+                    if step_count % 8 == 0: # 每15帧更新一次，保持高响应
                         b_gs, b_a, b_r, b_ngs, b_d, indices, weights = replay_buffer.sample(config.BATCH_SIZE)
                         transition_dict = {
                             'game_states': b_gs,
@@ -356,7 +405,7 @@ if __name__ == '__main__':
                         replay_buffer.update_priorities(indices, td_errors)
                         
                         # 衰减 epsilon（加快衰减：2000次更新后降为最低）
-                        agent.epsilon -= (config.INITIAL_EPSILON - config.FINAL_EPSILON) / 10000
+                        agent.epsilon -= (config.INITIAL_EPSILON - config.FINAL_EPSILON) / 70000
                         agent.epsilon = max(config.FINAL_EPSILON, agent.epsilon)
                         total_loss += loss
                 
@@ -366,27 +415,7 @@ if __name__ == '__main__':
                 if done:
                     print(f"[{i_episode}] 检测到游戏结束, 结算分数: {total_reward:.2f}")
 
-            # 控制循环速度（高精度绝对时间控帧）
-            next_frame_time += frame_interval
-            sleep_time = next_frame_time - time.time()
-            
-            if sleep_time > 0:
-                # 混合睡眠：留 2ms 死等，其余时间出让 CPU
-                if sleep_time > 0.002:
-                    time.sleep(sleep_time - 0.002)
-                while time.time() < next_frame_time:
-                    pass
-            else:
-                # 如果超时（例如反向传播耗时过长），重置基准时间，防止疯狂补帧加速
-                next_frame_time = time.time()
 
-        if i_episode % 10 == 0:
-            agent.save_model()
-        
-        # 每一轮结束都保存经验池，如果是超大数据量建议10-50轮保存一次，目前先每轮保存
-        if i_episode % 20 == 0:
-            replay_buffer.save(buffer_save_path)
-            
         avg_loss = total_loss / update_count if update_count > 0 else 0
         avg_reward = total_reward / update_count if update_count > 0 else 0
         episode_time = time.time() - episode_start_time
@@ -394,3 +423,12 @@ if __name__ == '__main__':
         action_fps = action_frame_count / episode_time if episode_time > 0 else 0
         print(f"第 {i_episode} 轮结束 | 平均奖励: {avg_reward:.7f} | 平均 Loss: {avg_loss:.4f} | Epsilon: {agent.epsilon:.6f}")
         print(f"| 总帧率: {fps:.2f} FPS | 动作帧率: {action_fps:.2f} FPS")
+
+
+        # 延长模型保存频率，大约每半小时(150 局) 一次
+        if i_episode % 150 == 0 and i_episode > 0:
+            agent.save_model()
+        
+        # 将庞大的经验池保存频率大幅延长（降低 SSD 损耗并告别 20 局卡死现象）
+        if i_episode % 1000 == 0 and i_episode > 0:
+            replay_buffer.save(buffer_save_path)

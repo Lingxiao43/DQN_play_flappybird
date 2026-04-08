@@ -3,3 +3,5 @@ __pycache__/
 model_gpu_5/
 .vscode/
 replay_buffer.pkl
+DQN实验记录.docx
+MnihEtAlHassibis15NatureControlDeepRL.pdf
