@@ -1,3 +1,6 @@
+"""
+主程序
+"""
 import cv2
 import time
 import base64

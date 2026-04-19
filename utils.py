@@ -1,3 +1,6 @@
+"""
+函数工具
+"""
 import numpy as np
 import time
 import directkeys

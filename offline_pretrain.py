@@ -1,3 +1,7 @@
+"""
+离线学习版
+"""
+
 import time
 import torch
 from My_DQN_torch_gpu import DQN, PrioritizedReplayBuffer
