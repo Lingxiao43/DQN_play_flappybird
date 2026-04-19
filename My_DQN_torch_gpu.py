@@ -37,8 +37,8 @@ class PrioritizedReplayBuffer:
     def sample(self, batch_size, beta=0.4):
         current_size = len(self.buffer)
         prios = self.priorities[:current_size]
-        probs = prios ** self.alpha
-        probs /= probs.sum()
+        probs = prios ** self.alpha # 根据优先级计算采样概率，alpha控制优先级的影响程度，0为均匀采样，越大越倾向于高优先级
+        probs /= probs.sum() # 归一化为概率分布
         
         # 按照 TD-Error 决定的概率进行非均匀采样
         indices = np.random.choice(current_size, batch_size, p=probs, replace=False)
@@ -46,7 +46,7 @@ class PrioritizedReplayBuffer:
         game_state, action, reward, next_game_state, done = zip(*transitions)
         
         # 计算重要性采样权重 (Importance Sampling Weights)
-        weights = (current_size * probs[indices]) ** (-beta)
+        weights = (current_size * probs[indices]) ** (-beta) # beta控制权重的补偿程度，0为不补偿，越大越补偿
         weights /= weights.max()
         
         return np.array(game_state), action, reward, np.array(next_game_state), done, indices, np.array(weights, dtype=np.float32)
@@ -199,19 +199,17 @@ class DQN():
         self.loss = nn.MSELoss()
         self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=config.LEARNING_RATE) # 使用Adam优化器
 
-        # 3、TensorBoard (替代原代码的 tf.summary.FileWriter)
-        self.writer = SummaryWriter(self.log_file)
-
-        # 4、加载模型
+        # 3、加载模型
         if os.path.exists(self.model_path):
             print("model exists, load model\n")
             # 读取旧参数
             checkpoint = torch.load(self.model_path)
+            print(f"成功加载模型文件: {self.model_path}，包含键: {list(checkpoint.keys())}")
 
             # --- 新增：判断是否是包含 epsilon 的新格式 ---
             if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
                 pretrained_dict = checkpoint['model_state_dict']
-                # self.epsilon = checkpoint.get('epsilon', self.epsilon) # 重置epsilon
+                self.epsilon = checkpoint.get('epsilon', self.epsilon)
                 self.count = checkpoint.get('count', self.count)
                 print(f"成功恢复保存的 Epsilon: {self.epsilon:.6f}, 已训练步数: {self.count}")
             else:
@@ -232,6 +230,10 @@ class DQN():
         else:
             print("model don't exists, create new one\n")
 
+        # 4、TensorBoard (替代原代码的 tf.summary.FileWriter)
+        # 将初始化延后到记载好 self.count 后，利用 purge_step 实现接着上一次断点记录，防止覆盖
+        self.writer = SummaryWriter(self.log_file, purge_step=self.count if self.count > 0 else None)
+
     # ---------------
     # 动作选择
     # ---------------
@@ -248,7 +250,7 @@ class DQN():
         if np.random.random() < self.epsilon:
             # action = np.random.randint(self.action_dim)
             # 90%概率不跳(0)，10%概率跳(1)。让小鸟在探索期呈现出自然的抛物线跌落，而不是火箭升空
-            action = 1 if np.random.random() < 0.12 else 0 
+            action = 1 if np.random.random() < 0.115 else 0 
         else:
             # 转为Tensor并加batch和通道维度。此时从uint8转换为float32并归一化
             game_tensor = torch.tensor(game_state, dtype=torch.float32).unsqueeze(0).to(self.device) / 255.0
@@ -288,7 +290,11 @@ class DQN():
         '''反向传播'''
         # 计算 TD误差 并带权重计算 Loss
         td_errors = q_targets - q_values
-        dqn_loss = torch.mean(weights * (td_errors ** 2))
+        #dqn_loss = torch.mean(weights * (td_errors ** 2))
+        # 使用 Smooth L1 Loss 并带入 PER 的权重
+        # reduction='none' 保证它返回对应每个 batch 样本的独立 loss，不自动求平均
+        smooth_l1 = nn.functional.smooth_l1_loss(q_values, q_targets, reduction='none')
+        dqn_loss = torch.mean(weights * smooth_l1)
         
         self.optimizer.zero_grad() # 清除梯度
         dqn_loss.backward() # 反向传播更新参数
@@ -303,6 +309,9 @@ class DQN():
         # TensorBoard 记录
         if self.count % 20 == 0:
             self.writer.add_scalar('loss', dqn_loss.item(), self.count)
+            # 【新增】：记录当前 Batch 的平均 Q 值和最大 Q 值
+            self.writer.add_scalar('Q_value/mean', q_values.mean().item(), self.count)
+            self.writer.add_scalar('Q_value/max', q_values.max().item(), self.count)
 
         return dqn_loss.item(), td_errors.detach().cpu().numpy().flatten()
     
@@ -317,5 +326,13 @@ class DQN():
             'epsilon': self.epsilon,
             'count': self.count
         }
-        torch.save(save_dict, self.model_path)
-        print(f"Save to path: {self.model_path} | 当前 Epsilon: {self.epsilon:.6f}")
+        
+        # 【防损坏安全保存法】
+        import os
+        temp_path = self.model_path + ".tmp"
+        # 1. 先安全写入临时文件
+        torch.save(save_dict, temp_path)
+        # 2. 写入成功后，瞬间替换原文件（此操作在系统底层是不可分割的“原子操作”，即使替换瞬间断电也不会损坏原文件）
+        os.replace(temp_path, self.model_path) 
+        
+        print(f"Save to path: {self.model_path} | 当前 Epsilon: {self.epsilon:.6f} | 已训练步数: {self.count}")
